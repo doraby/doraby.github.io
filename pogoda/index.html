@@ -415,9 +415,12 @@ const G = {
   cityName: localStorage.getItem('wx_name') || 'Kraków',
   forecastData: null,
   allActual: new Map(),
-  allMin: new Map(),      // date → temperature_2m_min (2026 + forecast)
+  allMin: new Map(),      // date → temperature_2m_min (observed/reanalysis only, dates < today)
   allPrecip: new Map(),   // date → precipitation_sum (2026)
   allSunshine: new Map(), // date → sunshine_duration in seconds (2026)
+  fcMax: new Map(),       // date → forecast temperature_2m_max (dates >= today only)
+  fcMin: new Map(),       // date → forecast temperature_2m_min (dates >= today only)
+  fcPrecip: new Map(),    // date → forecast precipitation_sum (dates >= today only)
   precipCache: new Map(), // "YYYY-MM" → Map(date → precip)  for historical months
   avgByDay: {},
   avgByDayMin: {},
@@ -429,8 +432,10 @@ const G = {
 };
 
 /* ── Helpers ── */
-const todayStr     = () => new Date().toISOString().slice(0,10);
-const dateOffset   = n => { const d=new Date(); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); };
+// Dates are computed in the station timezone (Europe/Warsaw), not UTC.
+const localISO     = d => d.toLocaleDateString('en-CA', { timeZone: 'Europe/Warsaw' });
+const todayStr     = () => localISO(new Date());
+const dateOffset   = n => { const d=new Date(); d.setDate(d.getDate()+n); return localISO(d); };
 const monthStart   = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-01`; };
 
 function fmtTemp(v) {
@@ -457,7 +462,7 @@ const TZ = () => 'Europe%2FWarsaw';
 
 const urlForecast = () =>
   `https://api.open-meteo.com/v1/forecast?latitude=${G.lat}&longitude=${G.lon}` +
-  `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,weathercode&timezone=${TZ()}&forecast_days=14&past_days=2`;
+  `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,weathercode&timezone=${TZ()}&forecast_days=14&past_days=7`;
 
 const urlArchive = (s,e,vars) =>
   `https://archive-api.open-meteo.com/v1/archive?latitude=${G.lat}&longitude=${G.lon}` +
@@ -466,6 +471,8 @@ const urlArchive = (s,e,vars) =>
 /* ── Build global stores ── */
 function buildGlobalData(archiveYear, forecastData, hist5yr) {
   G.allActual.clear(); G.allMin.clear(); G.allPrecip.clear(); G.allSunshine.clear(); G.precipCache.clear();
+  G.fcMax.clear(); G.fcMin.clear(); G.fcPrecip.clear();
+  const today = todayStr();
   Object.keys(G.avgByDay).forEach(k => delete G.avgByDay[k]);
   Object.keys(G.avgByDayMin).forEach(k => delete G.avgByDayMin[k]);
   Object.keys(G.avgSunnyByMonth).forEach(k => delete G.avgSunnyByMonth[k]);
@@ -532,9 +539,19 @@ function buildGlobalData(archiveYear, forecastData, hist5yr) {
   if (forecastData?.daily) {
     const {time, temperature_2m_max, temperature_2m_min, precipitation_sum} = forecastData.daily;
     time.forEach((dt,i) => {
-      const v=temperature_2m_max[i]; if(!G.allActual.has(dt)&&v!==null&&!isNaN(v)) G.allActual.set(dt,v);
-      const mn=temperature_2m_min?.[i]; if(!G.allMin.has(dt)&&mn!==null&&mn!==undefined) G.allMin.set(dt,mn);
-      const p=precipitation_sum?.[i]; if(!G.allPrecip.has(dt)&&p!==null&&p!==undefined) G.allPrecip.set(dt,p);
+      const v=temperature_2m_max[i], mn=temperature_2m_min?.[i], p=precipitation_sum?.[i];
+      if (dt >= today) {
+        // Today and future: forecast only, kept separate from observed data.
+        if(v!==null&&v!==undefined&&!isNaN(v)) G.fcMax.set(dt,v);
+        if(mn!==null&&mn!==undefined) G.fcMin.set(dt,mn);
+        if(p!==null&&p!==undefined) G.fcPrecip.set(dt,p);
+      } else {
+        // Past days the archive hasn't published yet (reanalysis lags a few days):
+        // fill from the model's past-days analysis, never from forecasts.
+        if(!G.allActual.has(dt)&&v!==null&&v!==undefined&&!isNaN(v)) G.allActual.set(dt,v);
+        if(!G.allMin.has(dt)&&mn!==null&&mn!==undefined) G.allMin.set(dt,mn);
+        if(!G.allPrecip.has(dt)&&p!==null&&p!==undefined) G.allPrecip.set(dt,p);
+      }
     });
   }
 }
@@ -548,21 +565,26 @@ function renderChart() {
   const precipMonth = G.precipCache.get(monthKey) || G.allPrecip;
   const mondayIndices = []; // indices of Mondays for vertical lines
   const moonData = [];
+  const today = todayStr();
+  const isFc = [];          // per-index: true if the value is a forecast (date >= today)
 
   for (let d=1; d<=days; d++) {
     const dt = `${viewYear}-${String(viewMonth+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
     const mmdd = dt.slice(5);
     const dow = new Date(dt+'T12:00:00').getDay(); // 0=Sun,1=Mon
     labels.push(d);
-    dsActual.push(G.allActual.has(dt) ? +G.allActual.get(dt).toFixed(1) : null);
-    dsMin.push(G.allMin.has(dt) ? +G.allMin.get(dt).toFixed(1) : null);
+    const fc = dt >= today;
+    isFc.push(fc);
+    const srcMax = fc ? G.fcMax : G.allActual, srcMin = fc ? G.fcMin : G.allMin;
+    dsActual.push(srcMax.has(dt) ? +srcMax.get(dt).toFixed(1) : null);
+    dsMin.push(srcMin.has(dt) ? +srcMin.get(dt).toFixed(1) : null);
     dsAvg.push(G.avgByDay[mmdd]!==undefined ? G.avgByDay[mmdd] : null);
     dsAvgMin.push(G.avgByDayMin[mmdd]!==undefined ? G.avgByDayMin[mmdd] : null);
     if (dow===0) mondayIndices.push(d-1); // 0-based index
 
     const phase = getMoonPhaseDays(dt);
-    const precip = precipMonth.get(dt) ?? 0;
-    const tmin = G.allMin.get(dt);
+    const precip = (fc ? G.fcPrecip : precipMonth).get(dt) ?? 0;
+    const tmin = srcMin.get(dt);
     moonData.push({ moon: moonEmoji(phase), rain: precip > 1, plant: isWaxing(phase) && precip > 1 && tmin !== undefined && tmin >= 0 });
   }
 
@@ -590,6 +612,19 @@ function renderChart() {
         const x = xs.getPixelForValue(i);
         ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
       });
+      // Boundary between observed data and forecast
+      const fcStart = isFc.indexOf(true);
+      if (fcStart > 0) {
+        const x = (xs.getPixelForValue(fcStart-1) + xs.getPixelForValue(fcStart)) / 2;
+        ctx.strokeStyle = 'rgba(88,166,255,0.5)';
+        ctx.setLineDash([2,3]);
+        ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(88,166,255,0.8)';
+        ctx.font = '10px -apple-system,BlinkMacSystemFont,sans-serif';
+        ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+        ctx.fillText('forecast →', x + 4, top + 2);
+      }
       ctx.restore();
     }
   };
@@ -634,9 +669,15 @@ function renderChart() {
     plugins: [mondayPlugin, peakLabelsPlugin],
     data: { labels, datasets: [
       { label: 'Max temp', data: dsActual, borderColor: '#f78166', backgroundColor: 'rgba(247,129,102,0.08)',
-        borderWidth: 2, pointRadius: 2, pointHoverRadius: 5, tension: 0.25, fill: true, spanGaps: false, order: 1 },
+        borderWidth: 2, pointRadius: 2, pointHoverRadius: 5, tension: 0.25, fill: true, spanGaps: false, order: 1,
+        pointStyle: ctx => isFc[ctx.dataIndex] ? 'rectRot' : 'circle',
+        segment: { borderDash: ctx => isFc[ctx.p1DataIndex] ? [6,4] : undefined,
+                   borderColor: ctx => isFc[ctx.p1DataIndex] ? 'rgba(247,129,102,0.55)' : undefined } },
       { label: 'Min temp', data: dsMin, borderColor: '#79c0ff', backgroundColor: 'transparent',
-        borderWidth: 1.5, borderDash: [3,3], pointRadius: 2, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 2 },
+        borderWidth: 1.5, borderDash: [3,3], pointRadius: 2, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 2,
+        pointStyle: ctx => isFc[ctx.dataIndex] ? 'rectRot' : 'circle',
+        segment: { borderDash: ctx => isFc[ctx.p1DataIndex] ? [6,4] : undefined,
+                   borderColor: ctx => isFc[ctx.p1DataIndex] ? 'rgba(121,192,255,0.55)' : undefined } },
       { label: 'Avg max 2016–2025', data: dsAvg, borderColor: 'rgba(247,129,102,0.25)', borderWidth: 1.5,
         borderDash: [5,4], backgroundColor: 'transparent', pointRadius: 0, pointHoverRadius: 3, tension: 0.3, order: 3 },
       { label: 'Avg min 2016–2025', data: dsAvgMin, borderColor: 'rgba(121,192,255,0.25)', borderWidth: 1.5,
@@ -656,11 +697,13 @@ function renderChart() {
             label: item => {
               if (item.raw===null) return null;
               const dt = `${viewYear}-${String(viewMonth+1).padStart(2,'0')}-${String(item.label).padStart(2,'0')}`;
-              const p = (G.precipCache.get(monthKey)||G.allPrecip).get(dt);
+              const fc = dt >= today;
+              const p = (fc ? G.fcPrecip : (G.precipCache.get(monthKey)||G.allPrecip)).get(dt);
               const moon = moonEmoji(getMoonPhaseDays(dt));
               const precip = p>0.1 ? `  💧 ${p.toFixed(1)} mm` : '';
               const base = `${item.dataset.label}: ${item.raw>=0?'+':''}${item.raw}°C`;
-              return item.datasetIndex===0 ? base + precip + `  ${moon}` : base;
+              const tag = fc && item.datasetIndex < 2 ? ' (forecast)' : '';
+              return item.datasetIndex===0 ? base + tag + precip + `  ${moon}` : base + tag;
             }
           }
         }
@@ -797,7 +840,7 @@ async function loadData() {
   const year = new Date().getFullYear();
   const [forecastData, archiveYearData, hist5yr] = await Promise.all([
     fetchJSON(urlForecast()),
-    fetchJSON(urlArchive(`${year}-01-01`, dateOffset(-2), 'temperature_2m_max,temperature_2m_min,precipitation_sum,sunshine_duration')),
+    fetchJSON(urlArchive(`${year}-01-01`, dateOffset(-1), 'temperature_2m_max,temperature_2m_min,precipitation_sum,sunshine_duration')),
     fetchJSON(urlArchive('2016-01-01','2025-12-31','temperature_2m_max,temperature_2m_min,precipitation_sum,sunshine_duration')),
   ]);
 
@@ -922,7 +965,7 @@ function renderPlantingCards() {
   // Build date→minTemp map from 14-day forecast
   const minByDate = {};
   fd.time.forEach((dt, i) => { minByDate[dt] = fd.temperature_2m_min[i]; });
-  const forecastDates = fd.time.slice().sort();
+  const forecastDates = fd.time.filter(dt => dt >= today).sort(); // future only, skip past_days
 
   const cards = PLANTS.map(plant => {
     // Find first forecast day where min temp >= plant requirement
